@@ -2,6 +2,7 @@ package server
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -138,6 +139,96 @@ func TestAnthropicMessagesCompat(t *testing.T) {
 	s.ServeHTTP(rec3, req3)
 	if rec3.Code != http.StatusUnauthorized || !strings.Contains(rec3.Body.String(), `"authentication_error"`) {
 		t.Fatalf("anthropic auth err: code=%d body=%s", rec3.Code, rec3.Body.String())
+	}
+}
+
+// Anthropic max_tokens 预算限制：流式与非流式均截断输出并返回 stop_reason="max_tokens"。
+func TestAnthropicMaxTokensEnforcement(t *testing.T) {
+	f := newFakeDoubao(t)
+	s, _ := newAuditTestServer(t, f.srv.URL, nil)
+
+	// 非流式：max_tokens=2 → 截断并返回 stop_reason="max_tokens"
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{
+		"model":"deepseek","max_tokens":2,
+		"messages":[{"role":"user","content":"你好"}]
+	}`))
+	req.Header.Set("x-api-key", "sk-down")
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("non-stream max_tokens code=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var out struct {
+		StopReason string `json:"stop_reason"`
+		Usage      struct {
+			OutputTokens int `json:"output_tokens"`
+		} `json:"usage"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+		t.Fatalf("parse: %v", err)
+	}
+	if out.StopReason != "max_tokens" || out.Usage.OutputTokens > 2 {
+		t.Fatalf("expected stop_reason=max_tokens & output_tokens<=2, got %+v (body=%s)", out, rec.Body.String())
+	}
+
+	// 流式：max_tokens=3 → 截断并在 message_delta 返回 stop_reason="max_tokens"
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{
+		"model":"deepseek","stream":true,"max_tokens":3,
+		"messages":[{"role":"user","content":"你好"}]
+	}`))
+	req2.Header.Set("x-api-key", "sk-down")
+	rec2 := httptest.NewRecorder()
+	s.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("stream max_tokens code=%d", rec2.Code)
+	}
+	body := rec2.Body.String()
+	if !strings.Contains(body, `"stop_reason":"max_tokens"`) {
+		t.Fatalf("stream expected stop_reason=max_tokens:\n%s", body)
+	}
+	if strings.Contains(body, "我是豆包。") {
+		t.Fatalf("stream should truncate before full reply:\n%s", body)
+	}
+}
+
+// Anthropic 上游中途断流：流内下发 event: error，不得误报 end_turn / message_stop。
+func TestAnthropicUpstreamMidStreamDrop(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			t.Fatal("ResponseWriter does not support Hijacker")
+		}
+		conn, bw, err := hj.Hijack()
+		if err != nil {
+			t.Fatalf("hijack: %v", err)
+		}
+		// 发送 chunked 响应头 + 一帧合法正文，然后不等终止块直接强关底层 TCP 连接模拟断流
+		_, _ = bw.WriteString("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n")
+		frame := "event: CHUNK_DELTA\ndata: {\"text\":\"前半段\"}\n\n"
+		_, _ = fmt.Fprintf(bw, "%x\r\n%s\r\n", len(frame), frame)
+		_ = bw.Flush()
+		_ = conn.Close()
+	}))
+	defer srv.Close()
+
+	s, _ := newAuditTestServer(t, srv.URL, nil)
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{
+		"model":"deepseek","stream":true,"max_tokens":1024,
+		"messages":[{"role":"user","content":"hi"}]
+	}`))
+	req.Header.Set("x-api-key", "sk-down")
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+
+	body := rec.Body.String()
+	if !strings.Contains(body, "前半段") {
+		t.Fatalf("expected partial text before drop:\n%s", body)
+	}
+	if !strings.Contains(body, "event: error") || !strings.Contains(body, `"type":"api_error"`) {
+		t.Fatalf("expected event: error on mid-stream drop:\n%s", body)
+	}
+	if strings.Contains(body, `"stop_reason":"end_turn"`) || strings.Contains(body, "event: message_stop") {
+		t.Fatalf("must NOT emit end_turn/message_stop after mid-stream drop:\n%s", body)
 	}
 }
 

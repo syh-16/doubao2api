@@ -123,6 +123,19 @@ GW_BASE=http://127.0.0.1:8850 PANEL_AUTH=admin:yourpass \
 
 打开 `http://127.0.0.1:8860` → 「密钥」页生成 key → 「模型」页看清单 → 「测试台」直接对话。
 
+### 4.1 Docker Compose 一键部署（可选）
+
+首次启动前先准备配置目录与强凭据（网关与面板默认仅绑定宿主机 `127.0.0.1`，且必须显式设置 `DOUBAO2API_ADMIN_TOKEN` 和 `PANEL_AUTH`；若 `./data/config.json` 未提前创建，容器首次启动也会自动从内置 `config.example.json` 初始化）：
+
+```bash
+mkdir -p data && cp config.example.json data/config.json
+export DOUBAO2API_ADMIN_TOKEN="$(openssl rand -hex 24)"
+export PANEL_AUTH="admin:your-strong-password"
+docker compose up -d --build
+```
+
+> 如需将网关监听暴露到宿主机非回环网卡，可额外设置 `GATEWAY_BIND=0.0.0.0`（管理面板建议保持 `127.0.0.1` 并通过 SSH 隧道或反向代理访问）。
+
 ### 5. 客户端配置
 
 ```bash

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"strings"
 	"time"
@@ -14,8 +15,8 @@ import (
 )
 
 // Anthropic Messages API（POST /v1/messages）兼容层：
-// 支持流式 / 非流式文本与 thinking 块、x-api-key 鉴权及 Anthropic 错误体。
-// 说明：目前仅支持文本/思考对话（stop_reason 恒为 end_turn），暂不支持 tool_use。
+// 支持流式 / 非流式文本与 thinking 块、max_tokens 输出上限、x-api-key 鉴权及 Anthropic 错误体。
+// 说明：目前仅支持文本/思考对话（stop_reason 为 end_turn 或 max_tokens），暂不支持 tool_use。
 
 type anthropicRequest struct {
 	Model     string          `json:"model"`
@@ -31,6 +32,37 @@ type anthropicRequest struct {
 		BudgetTokens int    `json:"budget_tokens"`
 	} `json:"thinking"`
 	Metadata map[string]any `json:"metadata"`
+}
+
+// maxRunesForTokens 按与 estimateTokens 相同的折算比例（1.7 字符/token）计算最大允许字符数，
+// 确保截断后的 estimateTokens(output) <= maxTokens。
+func maxRunesForTokens(maxTokens int) int {
+	if maxTokens <= 0 {
+		return 0
+	}
+	n := int(math.Floor(float64(maxTokens) * 1.7))
+	if n < 1 {
+		return 1
+	}
+	return n
+}
+
+// takeRunes 按 rune 预算截取字符串前缀，返回 (截取结果, 消耗的 rune 数, 是否发生截断)。
+func takeRunes(s string, budget int) (string, int, bool) {
+	if budget <= 0 {
+		if s == "" {
+			return "", 0, false
+		}
+		return "", 0, true
+	}
+	n := 0
+	for i := range s {
+		if n == budget {
+			return s[:i], n, true
+		}
+		n++
+	}
+	return s, n, false
 }
 
 func extractAnthropicText(raw json.RawMessage) string {
@@ -116,6 +148,10 @@ func (s *Server) anthropicMessages(w http.ResponseWriter, r *http.Request) {
 		writeAnthropicErr(w, http.StatusBadRequest, "messages 不能为空")
 		return
 	}
+	if areq.MaxTokens < 0 {
+		writeAnthropicErr(w, http.StatusBadRequest, "max_tokens 不能为负数")
+		return
+	}
 
 	mod := s.parseModelModifiers(areq.Model)
 	if !s.modelEnabled(mod.baseModel) {
@@ -160,10 +196,11 @@ func (s *Server) anthropicMessages(w http.ResponseWriter, r *http.Request) {
 	effort = effortOr(effort, s.cfg.WorkMode.ReasoningEffort)
 
 	creq := doubao.ChatRequest{
-		Model:    mod.displayModel,
-		Messages: msgs,
-		Stream:   areq.Stream,
-		Metadata: areq.Metadata,
+		Model:     mod.displayModel,
+		Messages:  msgs,
+		Stream:    areq.Stream,
+		MaxTokens: areq.MaxTokens,
+		Metadata:  areq.Metadata,
 	}
 	if areq.Metadata != nil {
 		if uid, ok := areq.Metadata["user_id"].(string); ok {
@@ -175,6 +212,7 @@ func (s *Server) anthropicMessages(w http.ResponseWriter, r *http.Request) {
 		displayModel: mod.displayModel,
 		baseModel:    mod.baseModel,
 		effort:       effort,
+		maxTokens:    areq.MaxTokens,
 		promptTokens: estimatePromptTokens(msgs),
 		started:      started,
 	}
@@ -196,11 +234,16 @@ func (s *Server) anthropicStreamOut(w http.ResponseWriter, r *http.Request, body
 	fl, _ := w.(http.Flusher)
 	w.WriteHeader(http.StatusOK)
 
-	sk := &sink{ch: make(chan ev, 64)}
+	stopSink := make(chan struct{})
+	defer close(stopSink)
+
+	sk := &sink{ch: make(chan ev, 64), done: stopSink}
+	var pumpErr error
 	go func() {
 		defer close(sk.ch)
 		if err := doubao.Pump(body, sk); err != nil && err != io.EOF {
-			logf("pump_error acct=%s err=%v", acct, err)
+			pumpErr = err
+			logf("pump_error acct=%s proto=anthropic err=%v", acct, err)
 		}
 	}()
 
@@ -221,6 +264,10 @@ func (s *Server) anthropicStreamOut(w http.ResponseWriter, r *http.Request, body
 	curType := ""
 	curIdx := -1
 	wrote := false
+	maxRunes := maxRunesForTokens(opt.maxTokens)
+	usedRunes := 0
+	var emittedText, emittedReason strings.Builder
+	hitMaxTokens := false
 
 	closeBlock := func() {
 		if curType != "" {
@@ -250,7 +297,22 @@ func (s *Server) anthropicStreamOut(w http.ResponseWriter, r *http.Request, body
 		}
 	}
 
-	for {
+	// applyBudget 按 max_tokens 预算截断当前片段；触及上限时返回 (片段, true)。
+	applyBudget := func(chunk string) (string, bool) {
+		if maxRunes <= 0 {
+			usedRunes += utf8.RuneCountInString(chunk)
+			return chunk, false
+		}
+		rem := maxRunes - usedRunes
+		if rem <= 0 {
+			return "", true
+		}
+		part, used, cut := takeRunes(chunk, rem)
+		usedRunes += used
+		return part, cut
+	}
+
+	for !hitMaxTokens {
 		select {
 		case <-r.Context().Done():
 			logf("client_gone acct=%s proto=anthropic elapsed=%s", acct, time.Since(opt.started).Round(time.Millisecond))
@@ -259,56 +321,96 @@ func (s *Server) anthropicStreamOut(w http.ResponseWriter, r *http.Request, body
 			writeAnthropicEvent(w, fl, "ping", map[string]any{"type": "ping"})
 		case e, ok := <-sk.ch:
 			if !ok {
-				if !wrote && sk.final.Len() == 0 && sk.reason.Len() == 0 {
-					openBlock("text")
-					writeAnthropicEvent(w, fl, "content_block_delta", map[string]any{
-						"type": "content_block_delta", "index": curIdx,
-						"delta": map[string]any{"type": "text_delta", "text": "(空响应)"},
+				// 上游中途断流：明确在流内下发 Anthropic error 事件，不误报 end_turn / message_stop
+				if pumpErr != nil {
+					writeAnthropicEvent(w, fl, "error", map[string]any{
+						"type":  "error",
+						"error": map[string]any{"type": "api_error", "message": "上游流中断: " + pumpErr.Error()},
 					})
+					chars := utf8.RuneCountInString(emittedText.String())
+					s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusBadGateway, int(time.Since(opt.started)/time.Millisecond))
+					return http.StatusBadGateway, false
 				}
-				closeBlock()
-				outTok := estimateTokens(sk.final.String() + sk.reason.String())
-				writeAnthropicEvent(w, fl, "message_delta", map[string]any{
-					"type":  "message_delta",
-					"delta": map[string]any{"stop_reason": "end_turn", "stop_sequence": nil},
-					"usage": map[string]any{"output_tokens": outTok},
-				})
-				writeAnthropicEvent(w, fl, "message_stop", map[string]any{"type": "message_stop"})
-
-				chars := utf8.RuneCountInString(sk.final.String())
-				logf("ok acct=%s model=%s proto=anthropic stream=true latency=%s chars=%d", acct, opt.displayModel, time.Since(opt.started).Round(time.Millisecond), chars)
-				s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusOK, int(time.Since(opt.started)/time.Millisecond))
-				return http.StatusOK, false
+				goto finish
 			}
 			switch e.kind {
 			case evReason:
-				openBlock("thinking")
-				writeAnthropicEvent(w, fl, "content_block_delta", map[string]any{
-					"type": "content_block_delta", "index": curIdx,
-					"delta": map[string]any{"type": "thinking_delta", "thinking": e.text},
-				})
+				part, cut := applyBudget(e.text)
+				if part != "" {
+					openBlock("thinking")
+					emittedReason.WriteString(part)
+					writeAnthropicEvent(w, fl, "content_block_delta", map[string]any{
+						"type": "content_block_delta", "index": curIdx,
+						"delta": map[string]any{"type": "thinking_delta", "thinking": part},
+					})
+				}
+				if cut {
+					hitMaxTokens = true
+				}
 			case evText:
-				openBlock("text")
-				wrote = true
-				writeAnthropicEvent(w, fl, "content_block_delta", map[string]any{
-					"type": "content_block_delta", "index": curIdx,
-					"delta": map[string]any{"type": "text_delta", "text": e.text},
-				})
+				part, cut := applyBudget(e.text)
+				if part != "" {
+					openBlock("text")
+					wrote = true
+					emittedText.WriteString(part)
+					writeAnthropicEvent(w, fl, "content_block_delta", map[string]any{
+						"type": "content_block_delta", "index": curIdx,
+						"delta": map[string]any{"type": "text_delta", "text": part},
+					})
+				}
+				if cut {
+					hitMaxTokens = true
+				}
 			case evConv:
 				s.setConv(convKey, e.conv, e.section, acct)
 			case evFinish:
-				if e.brief != "" && !wrote && sk.final.Len() == 0 {
-					openBlock("text")
-					wrote = true
-					sk.final.WriteString(e.brief)
-					writeAnthropicEvent(w, fl, "content_block_delta", map[string]any{
-						"type": "content_block_delta", "index": curIdx,
-						"delta": map[string]any{"type": "text_delta", "text": e.brief},
-					})
+				if e.brief != "" && !wrote && emittedText.Len() == 0 {
+					part, cut := applyBudget(e.brief)
+					if part != "" {
+						openBlock("text")
+						wrote = true
+						emittedText.WriteString(part)
+						writeAnthropicEvent(w, fl, "content_block_delta", map[string]any{
+							"type": "content_block_delta", "index": curIdx,
+							"delta": map[string]any{"type": "text_delta", "text": part},
+						})
+					}
+					if cut {
+						hitMaxTokens = true
+					}
 				}
 			}
 		}
 	}
+
+finish:
+	if !wrote && emittedText.Len() == 0 && emittedReason.Len() == 0 {
+		openBlock("text")
+		writeAnthropicEvent(w, fl, "content_block_delta", map[string]any{
+			"type": "content_block_delta", "index": curIdx,
+			"delta": map[string]any{"type": "text_delta", "text": "(空响应)"},
+		})
+	}
+	closeBlock()
+	stopReason := "end_turn"
+	if hitMaxTokens {
+		stopReason = "max_tokens"
+	}
+	outTok := estimateTokens(emittedText.String() + emittedReason.String())
+	if opt.maxTokens > 0 && outTok > opt.maxTokens {
+		outTok = opt.maxTokens
+	}
+	writeAnthropicEvent(w, fl, "message_delta", map[string]any{
+		"type":  "message_delta",
+		"delta": map[string]any{"stop_reason": stopReason, "stop_sequence": nil},
+		"usage": map[string]any{"output_tokens": outTok},
+	})
+	writeAnthropicEvent(w, fl, "message_stop", map[string]any{"type": "message_stop"})
+
+	chars := utf8.RuneCountInString(emittedText.String())
+	logf("ok acct=%s model=%s proto=anthropic stream=true stop=%s latency=%s chars=%d", acct, opt.displayModel, stopReason, time.Since(opt.started).Round(time.Millisecond), chars)
+	s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusOK, int(time.Since(opt.started)/time.Millisecond))
+	return http.StatusOK, false
 }
 
 func (s *Server) anthropicWholeOut(w http.ResponseWriter, r *http.Request, body io.Reader, convKey, acct string, opt chatDispatchOpts) (int, bool) {
@@ -344,6 +446,25 @@ func (s *Server) anthropicWholeOut(w http.ResponseWriter, r *http.Request, body 
 		writeAnthropicErr(w, http.StatusBadGateway, "上游没有返回内容")
 		return http.StatusBadGateway, false
 	}
+
+	stopReason := "end_turn"
+	if maxRunes := maxRunesForTokens(opt.maxTokens); maxRunes > 0 {
+		rem := maxRunes
+		rPart, rUsed, rCut := takeRunes(reasoning, rem)
+		reasoning = rPart
+		rem -= rUsed
+		if rCut {
+			text = ""
+			stopReason = "max_tokens"
+		} else {
+			tPart, _, tCut := takeRunes(text, rem)
+			text = tPart
+			if tCut {
+				stopReason = "max_tokens"
+			}
+		}
+	}
+
 	content := make([]map[string]any, 0, 2)
 	if reasoning != "" {
 		content = append(content, map[string]any{"type": "thinking", "thinking": reasoning})
@@ -352,13 +473,16 @@ func (s *Server) anthropicWholeOut(w http.ResponseWriter, r *http.Request, body 
 		content = append(content, map[string]any{"type": "text", "text": text})
 	}
 	outTok := estimateTokens(text + reasoning)
+	if opt.maxTokens > 0 && outTok > opt.maxTokens {
+		outTok = opt.maxTokens
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"id":            "msg_" + shortHash(convKey+newUUID()),
 		"type":          "message",
 		"role":          "assistant",
 		"model":         opt.displayModel,
 		"content":       content,
-		"stop_reason":   "end_turn",
+		"stop_reason":   stopReason,
 		"stop_sequence": nil,
 		"usage": map[string]any{
 			"input_tokens":  opt.promptTokens,
@@ -366,7 +490,7 @@ func (s *Server) anthropicWholeOut(w http.ResponseWriter, r *http.Request, body 
 		},
 	})
 	chars := utf8.RuneCountInString(text)
-	logf("ok acct=%s model=%s proto=anthropic stream=false latency=%s chars=%d", acct, opt.displayModel, time.Since(opt.started).Round(time.Millisecond), chars)
+	logf("ok acct=%s model=%s proto=anthropic stream=false stop=%s latency=%s chars=%d", acct, opt.displayModel, stopReason, time.Since(opt.started).Round(time.Millisecond), chars)
 	s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusOK, int(time.Since(opt.started)/time.Millisecond))
 	return http.StatusOK, false
 }

@@ -374,6 +374,7 @@ type chatDispatchOpts struct {
 	baseModel    string
 	effort       string
 	thinkTag     bool
+	maxTokens    int
 	promptTokens int
 	includeUsage bool
 	started      time.Time
@@ -618,9 +619,10 @@ func (s *Server) forward(w http.ResponseWriter, r *http.Request, req *doubao.Cha
 	return code, rt, ""
 }
 
-// sink 把 SSE 事件转发到 channel。
+// sink 把 SSE 事件转发到 channel；done 关闭后不再阻塞写端（防止提前截断/断连泄漏协程）。
 type sink struct {
 	ch     chan ev
+	done   <-chan struct{}
 	final  strings.Builder
 	reason strings.Builder
 }
@@ -641,10 +643,21 @@ const (
 	evFinish
 )
 
-func (s *sink) OnText(t string)                    { s.final.WriteString(t); s.ch <- ev{kind: evText, text: t} }
-func (s *sink) OnReasoning(t string)               { s.reason.WriteString(t); s.ch <- ev{kind: evReason, text: t} }
-func (s *sink) OnConversation(c, sec string)       { s.ch <- ev{kind: evConv, conv: c, section: sec} }
-func (s *sink) OnFinish(endType int, brief string) { s.ch <- ev{kind: evFinish, endType: endType, brief: brief} }
+func (s *sink) send(e ev) {
+	if s.done == nil {
+		s.ch <- e
+		return
+	}
+	select {
+	case s.ch <- e:
+	case <-s.done:
+	}
+}
+
+func (s *sink) OnText(t string)                    { s.final.WriteString(t); s.send(ev{kind: evText, text: t}) }
+func (s *sink) OnReasoning(t string)               { s.reason.WriteString(t); s.send(ev{kind: evReason, text: t}) }
+func (s *sink) OnConversation(c, sec string)       { s.send(ev{kind: evConv, conv: c, section: sec}) }
+func (s *sink) OnFinish(endType int, brief string) { s.send(ev{kind: evFinish, endType: endType, brief: brief}) }
 
 // streamOut OpenAI 流式输出（首帧 role / model / system_fingerprint / 可选 <think> / include_usage）。
 func (s *Server) streamOut(w http.ResponseWriter, r *http.Request, body io.Reader, convKey, acct string, opt chatDispatchOpts) (int, bool) {
