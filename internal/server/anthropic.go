@@ -264,6 +264,7 @@ func (s *Server) anthropicStreamOut(w http.ResponseWriter, r *http.Request, body
 	curType := ""
 	curIdx := -1
 	wrote := false
+	sawFinish := false
 	maxRunes := maxRunesForTokens(opt.maxTokens)
 	usedRunes := 0
 	var emittedText, emittedReason strings.Builder
@@ -321,11 +322,17 @@ func (s *Server) anthropicStreamOut(w http.ResponseWriter, r *http.Request, body
 			writeAnthropicEvent(w, fl, "ping", map[string]any{"type": "ping"})
 		case e, ok := <-sk.ch:
 			if !ok {
-				// 上游中途断流：明确在流内下发 Anthropic error 事件，不误报 end_turn / message_stop
-				if pumpErr != nil {
+				// 上游中途断流或未收到 SSE_REPLY_END 即 EOF：明确在流内下发 Anthropic error 事件，不误报 end_turn / message_stop
+				if pumpErr != nil || !sawFinish {
+					errMsg := "上游流未收到结束事件即关闭 (unexpected EOF)"
+					if pumpErr != nil {
+						errMsg = "上游流中断: " + pumpErr.Error()
+					} else {
+						logf("pump_eof_without_finish acct=%s proto=anthropic stream=true", acct)
+					}
 					writeAnthropicEvent(w, fl, "error", map[string]any{
 						"type":  "error",
-						"error": map[string]any{"type": "api_error", "message": "上游流中断: " + pumpErr.Error()},
+						"error": map[string]any{"type": "api_error", "message": errMsg},
 					})
 					chars := utf8.RuneCountInString(emittedText.String())
 					s.recordUsage(apiKeyFrom(r.Context()), opt.displayModel, chars, http.StatusBadGateway, int(time.Since(opt.started)/time.Millisecond))
@@ -364,6 +371,7 @@ func (s *Server) anthropicStreamOut(w http.ResponseWriter, r *http.Request, body
 			case evConv:
 				s.setConv(convKey, e.conv, e.section, acct)
 			case evFinish:
+				sawFinish = true
 				if e.brief != "" && !wrote && emittedText.Len() == 0 {
 					part, cut := applyBudget(e.brief)
 					if part != "" {
@@ -416,6 +424,7 @@ finish:
 func (s *Server) anthropicWholeOut(w http.ResponseWriter, r *http.Request, body io.Reader, convKey, acct string, opt chatDispatchOpts) (int, bool) {
 	sk := &sink{ch: make(chan ev, 256)}
 	var briefFallback string
+	sawFinish := false
 	done := make(chan struct{})
 	go func() {
 		for e := range sk.ch {
@@ -423,6 +432,7 @@ func (s *Server) anthropicWholeOut(w http.ResponseWriter, r *http.Request, body 
 			case evConv:
 				s.setConv(convKey, e.conv, e.section, acct)
 			case evFinish:
+				sawFinish = true
 				if e.brief != "" && briefFallback == "" {
 					briefFallback = e.brief
 				}
@@ -435,6 +445,11 @@ func (s *Server) anthropicWholeOut(w http.ResponseWriter, r *http.Request, body 
 	<-done
 	if err != nil && err != io.EOF {
 		writeAnthropicErr(w, http.StatusBadGateway, "上游流读取失败: "+err.Error())
+		return http.StatusBadGateway, false
+	}
+	if !sawFinish {
+		logf("pump_eof_without_finish acct=%s proto=anthropic stream=false", acct)
+		writeAnthropicErr(w, http.StatusBadGateway, "上游流未收到结束事件即关闭 (unexpected EOF)")
 		return http.StatusBadGateway, false
 	}
 	text := sk.final.String()

@@ -125,16 +125,18 @@ GW_BASE=http://127.0.0.1:8850 PANEL_AUTH=admin:yourpass \
 
 ### 4.1 Docker Compose 一键部署（可选）
 
-首次启动前先准备配置目录与强凭据（网关与面板默认仅绑定宿主机 `127.0.0.1`，且必须显式设置 `DOUBAO2API_ADMIN_TOKEN` 和 `PANEL_AUTH`；若 `./data/config.json` 未提前创建，容器首次启动也会自动从内置 `config.example.json` 初始化）：
+首次启动前先准备数据目录与强管理凭据（网关与面板默认仅绑定宿主机 `127.0.0.1`，且必须显式设置 `DOUBAO2API_ADMIN_TOKEN` 和 `PANEL_AUTH`；若 `./data/config.json` 尚不存在，容器首次启动会自动初始化默认配置并**清空 `api_keys`**，避免暴露固定示例密钥）：
 
 ```bash
-mkdir -p data && cp config.example.json data/config.json
+mkdir -p data
 export DOUBAO2API_ADMIN_TOKEN="$(openssl rand -hex 24)"
 export PANEL_AUTH="admin:your-strong-password"
 docker compose up -d --build
 ```
 
-> 如需将网关监听暴露到宿主机非回环网卡，可额外设置 `GATEWAY_BIND=0.0.0.0`（管理面板建议保持 `127.0.0.1` 并通过 SSH 隧道或反向代理访问）。
+启动后请先打开管理面板（`http://127.0.0.1:8860`）在「密钥」页生成业务密钥，再调用 `/v1/*` 接口（如手动复制 `config.example.json`，也请先清空或替换其中的示例 `api_keys`）。
+
+> 如需将网关监听暴露到宿主机非回环网卡，请先在面板创建业务密钥后再设置 `GATEWAY_BIND=0.0.0.0`（管理面板建议保持 `127.0.0.1` 并通过 SSH 隧道或反向代理访问）。
 
 ### 5. 客户端配置
 

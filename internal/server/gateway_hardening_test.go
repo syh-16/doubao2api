@@ -232,6 +232,54 @@ func TestAnthropicUpstreamMidStreamDrop(t *testing.T) {
 	}
 }
 
+// Anthropic 上游正常 EOF 但缺少 SSE_REPLY_END（例如反代提前关闭流）：流式下发 event: error，非流式返回 502。
+func TestAnthropicUpstreamPrematureEOF(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("event: CHUNK_DELTA\ndata: {\"text\":\"前半段\"}\n\n"))
+		if fl, ok := w.(http.Flusher); ok {
+			fl.Flush()
+		}
+		// 正常返回（传输层干净 EOF），但不发送 SSE_REPLY_END
+	}))
+	defer srv.Close()
+
+	s, _ := newAuditTestServer(t, srv.URL, nil)
+
+	// 流式：流内返回 event: error，不得误报 end_turn / message_stop
+	req := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{
+		"model":"deepseek","stream":true,"max_tokens":1024,
+		"messages":[{"role":"user","content":"hi"}]
+	}`))
+	req.Header.Set("x-api-key", "sk-down")
+	rec := httptest.NewRecorder()
+	s.ServeHTTP(rec, req)
+
+	body := rec.Body.String()
+	if !strings.Contains(body, "前半段") {
+		t.Fatalf("expected partial text before premature EOF:\n%s", body)
+	}
+	if !strings.Contains(body, "event: error") || !strings.Contains(body, `"type":"api_error"`) {
+		t.Fatalf("expected event: error on premature EOF without SSE_REPLY_END:\n%s", body)
+	}
+	if strings.Contains(body, `"stop_reason":"end_turn"`) || strings.Contains(body, "event: message_stop") {
+		t.Fatalf("must NOT emit end_turn/message_stop on premature EOF:\n%s", body)
+	}
+
+	// 非流式：返回 502 Anthropic api_error，不得返回 200 end_turn
+	req2 := httptest.NewRequest(http.MethodPost, "/v1/messages", strings.NewReader(`{
+		"model":"deepseek","stream":false,"max_tokens":1024,
+		"messages":[{"role":"user","content":"hi"}]
+	}`))
+	req2.Header.Set("x-api-key", "sk-down")
+	rec2 := httptest.NewRecorder()
+	s.ServeHTTP(rec2, req2)
+	if rec2.Code != http.StatusBadGateway || !strings.Contains(rec2.Body.String(), `"type":"api_error"`) {
+		t.Fatalf("non-stream premature EOF expected 502 api_error, got code=%d body=%s", rec2.Code, rec2.Body.String())
+	}
+}
+
 // CORS 预检、/v1/models/{id}、enabled=false 过滤与 JSON 404。
 func TestCORSModelByIDAndNotFound(t *testing.T) {
 	f := newFakeDoubao(t)
