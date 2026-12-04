@@ -201,10 +201,11 @@ Content-Type: application/json
 
 除 `tool_local` 循环外，实测证实豆包支持通过**个人 Connector** 直接接入标准外部 MCP 服务，协议更稳定且无需逆向内部沙箱状态机：
 
-### 1. 网关访问控制要求
+### 1. 网关访问控制与权限边界
 
-网关在 `internal/server/mcp.go` 内置标准 JSON-RPC 2.0 端点 `POST/GET /mcp`（内置 `Bash` / `Read` / `Write` / `List`，路径限定在 `work_mode.workspace` 内），默认执行以下访问控制：
+网关在 `internal/server/mcp.go` 内置 Streamable HTTP / JSON-RPC 2.0 端点 `POST /mcp`（内置 `Bash` / `Read` / `Write` / `List`），其权限与访问控制如下：
 
+- **工具权限边界**：`Read` / `Write` / `List` 通过 `resolveWithinRoot` 严格限制在 `work_mode.workspace` 目录内（防 `../` 路径穿越）；**`Bash` 仅将 `work_mode.workspace` 设为 Shell 起始工作目录（`cmd.Dir`）并受 `mcp.exec_timeout_seconds` 超时限制，不构成文件系统隔离，命令仍拥有网关进程完整的文件与系统访问权限**（需隔离请使用容器或低权限运行用户）。
 - **未配置令牌时**：仅允许本机回环地址（`127.0.0.1` / `::1`）访问，直接配置远程 `endpoint` 会被网关返回 `403`（`-32001`）拒绝。
 - **配置令牌后**：在 `config.json` 设置 `mcp.token` 或环境变量 `DOUBAO2API_MCP_TOKEN`，所有本机及远程调用均需携带相同令牌（支持 `Authorization: Bearer <token>`、`x-api-key: <token>` 或 `?token=<token>`）；使用 `scripts/mcp_stdio_bridge.py` 时在环境变量设置 `MCP_HTTP_TOKEN`。
 - **显式公网放行**：`mcp.allow_public: true` 仅限受信任隔离内网，公网环境禁止开启。
@@ -221,22 +222,22 @@ Content-Type: application/json
   "name": "dsh-bridge",
   "description": "本地工具桥接",
   "mcp_config": {
-    "transport_type": 2,
+    "transport_type": 1,
     "endpoint": "https://<your-https-host>/mcp?token=<mcp.token>"
   }
 }
 ```
 
 - **响应**：`{"data":{"connector":{"connector_id":"471206408706","enabled":true}},"code":0}`
-- **传输类型（`transport_type`）**：`1` = `STREAMABLE_HTTP`、`2` = `SSE_HTTP`（`3` 会报 `connector config format illegal`）；本机也可使用 `stdio_config{command, params, env}` 拉起 `scripts/mcp_stdio_bridge.py` 并通过 `MCP_HTTP_TOKEN` 传递令牌。
+- **传输类型（`transport_type`）**：当前网关通过 `POST /mcp` 实现 Streamable HTTP，**请使用 `1`（`STREAMABLE_HTTP`）**；`GET /mcp` 目前仅返回空响应，无法完成传统 `2`（`SSE_HTTP`）握手（`3` 会报 `connector config format illegal`）。本机也可使用 `stdio_config{command, params, env}` 拉起 `scripts/mcp_stdio_bridge.py` 并通过 `MCP_HTTP_TOKEN` 传递令牌。
 - **管理端点**：更新用 `.../connector/update_personal`，会话级启停用 `.../skills/connector/set_conversation_enabled`。
 - **完整接入配置**：见 [README.md](../README.md#-工具调用与-mcp-接入)。
 
 | 对比维度 | `tool_local` 桥接 | 官方 MCP Connector |
 |---|---|---|
-| 协议标准 | 豆包私有轮询协议 | 标准 MCP（JSON-RPC 2.0） |
+| 协议标准 | 豆包私有轮询协议 | 标准 MCP（Streamable HTTP / JSON-RPC 2.0） |
 | 维护成本 | 高（易随客户端版本变动） | 低（官方开放接口） |
-| 访问安全 | 复用账号 Cookie + 工作区沙箱 | 默认仅回环 + `mcp.token` 鉴权 + 工作区沙箱 |
+| 权限与安全 | 复用账号 Cookie + `local.workspace.apply` 路径约束 | 默认仅回环 + `mcp.token` 鉴权（`Read`/`Write`/`List` 路径约束；`Bash` 继承网关进程权限） |
 | 适用场景 | 模拟客户端内置 Agent 循环 | 为模型或 IDE 挂载自定义本机/远程工具 |
 
 ---

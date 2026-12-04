@@ -31,7 +31,7 @@
 - **多密钥分发与统计**：`/v1/*` 强制校验 API Key（支持 `Authorization: Bearer` / `x-api-key`），按密钥统计 7 日与当日估算用量。
 - **跨域与容器化**：`/v1/*` 默认支持 CORS 预检（可配 `cors.allow_origins`），内置多阶段 `Dockerfile`、`docker-compose.yml` 与 Windows x64 预编译包发布。
 - **每日自动签到 & 额度查询**：定时调用豆包签到接口领额度并落盘，实时汇总账号剩余额度；上游静默超阈值自动下发 SSE `: ping` 心跳保活。
-- **内置安全 MCP Server**：暴露 `/mcp`（JSON-RPC 2.0），默认仅限回环访问，支持 `mcp.token` / `DOUBAO2API_MCP_TOKEN` 鉴权与 `work_mode.workspace` 路径沙箱。
+- **内置 MCP Server**：暴露 `/mcp`（Streamable HTTP / JSON-RPC 2.0），默认仅限回环访问，支持 `mcp.token` / `DOUBAO2API_MCP_TOKEN` 鉴权；`Read`/`Write`/`List` 路径限制在 `work_mode.workspace` 内，`Bash` 具备执行超时控制。
 
 ### 现代管理面板（FastAPI + 零构建单页前端，8 个页签）
 支持**深色 / 浅色一键切换**与**移动端抽屉导航**，无需安装 Node.js 即可运行：
@@ -146,7 +146,7 @@ cp config.example.json config.json
     "bot_id": "7338286299411103781",
     "mode_id": "3",
     "reasoning_effort": "4",
-    "workspace": ""                       // MCP / agent_bridge 允许访问的根目录
+    "workspace": ""                       // Read/Write/List 与 agent_bridge 根目录；Bash 仅以此为起始工作目录
   },
   "mcp": {
     "token": "",                          // 留空则仅回环可访问；也可设环境变量 DOUBAO2API_MCP_TOKEN
@@ -257,7 +257,7 @@ print(resp.choices[0].message.content)
 
 | 方法 | 路径 | 访问控制 | 说明 |
 |---|---|---|---|
-| `POST` / `GET` | `/mcp` | 默认仅回环；配置 `mcp.token` 后强制令牌鉴权 | JSON-RPC 2.0 MCP Server（支持 IDE 与豆包个人 Connector） |
+| `POST` | `/mcp` | 默认仅回环；配置 `mcp.token` 后强制令牌鉴权 | Streamable HTTP / JSON-RPC 2.0 MCP Server（`GET /mcp` 仅返回空占位响应，不支持传统 SSE 握手） |
 
 > [!NOTE]
 > - `/admin/*` 默认**仅允许回环地址（`127.0.0.1` / `::1`）访问**；跨主机管理需显式配置 `admin_token` 或环境变量 `DOUBAO2API_ADMIN_TOKEN`。
@@ -297,24 +297,25 @@ print(resp.choices[0].message.content)
 
 ### 路线 A：内置 MCP Server（推荐，工具真实执行）
 
-网关在 `internal/server/mcp.go` 内置标准 JSON-RPC 2.0 MCP Server（端点：`POST/GET /mcp`），支持 `initialize`、`notifications/initialized`、`ping`、`tools/list`、`tools/call`：
+网关在 `internal/server/mcp.go` 内置 Streamable HTTP（JSON-RPC 2.0）MCP Server（端点：`POST /mcp`），支持 `initialize`、`notifications/initialized`、`ping`、`tools/list`、`tools/call`：
 
-| 内置工具 | 说明 | 安全边界 |
+| 内置工具 | 说明 | 边界与权限说明 |
 |---|---|---|
-| `Bash` | 执行本机 Shell 命令（Windows 走 PowerShell，Linux/macOS 走 `/bin/sh`） | 位于 `work_mode.workspace` 内，受 `mcp.exec_timeout_seconds`（默认 30s）超时限制 |
-| `Read` | 读取工作区内文件，返回带行号文本 | 严格限制在 `work_mode.workspace` 根目录内（防 `../` 路径穿越） |
+| `Bash` | 执行本机 Shell 命令（Windows 走 PowerShell，Linux/macOS 走 `/bin/sh`） | **仅将 `work_mode.workspace` 设为 Shell 起始工作目录（不提供文件系统隔离）**，命令仍继承网关进程完整的文件与系统访问权限；受 `mcp.exec_timeout_seconds`（默认 30s）超时限制 |
+| `Read` | 读取工作区内文件，返回带行号文本 | 路径严格限制在 `work_mode.workspace` 根目录内（防 `../` 路径穿越） |
 | `Write` | 覆盖或新建工作区内文件 | 同上 |
 | `List` | 列出工作区内目录内容 | 同上 |
 
 #### 1. 访问控制与鉴权配置
 
 > [!IMPORTANT]
-> `/mcp` 具备本地命令执行与文件读写能力，网关已内置严格访问控制（见 `internal/server/mcp.go`）：
+> `/mcp` 具备本地命令执行与文件读写能力，部署前请注意以下访问控制与权限边界（见 `internal/server/mcp.go`）：
 > - **默认策略**：未配置令牌时**仅允许本机回环地址（`127.0.0.1` / `::1`）访问**，来自非回环地址的请求会直接返回 `403`（JSON-RPC 错误码 `-32001`）。
 > - **令牌鉴权（跨主机 / 生产推荐）**：在 `config.json` 中设置 `mcp.token` 或通过环境变量 `DOUBAO2API_MCP_TOKEN` 配置强随机令牌。**一旦配置令牌，本机与远程客户端均必须提供相同令牌**，支持以下三种传参方式（后端使用常量时间比对）：
 >   - 请求头 `Authorization: Bearer <token>`（推荐）
 >   - 请求头 `x-api-key: <token>`
 >   - 查询参数 `?token=<token>`（适用于不支持自定义请求头的客户端，建议配合 HTTPS 使用）
+> - **权限隔离边界**：`work_mode.workspace` 仅对 `Read` / `Write` / `List` 做路径约束；`Bash` 仅以该目录作为初始工作目录（`cmd.Dir`），**不构成文件系统隔离**，如需限制命令访问范围请以低权限用户或在容器/虚拟机中运行网关。
 > - **跨主机安全传输**：两端不在同一主机时，请使用受信任的 HTTPS 反向代理并启用 `mcp.token`，或通过 SSH 隧道转发至网关回环地址。
 > - **`mcp.allow_public`**：仅在完全隔离的受信任内网按需设为 `true`；**严禁在公网环境开启**。
 
@@ -362,14 +363,14 @@ Content-Type: application/json
   "name": "my-bridge",
   "description": "本地工具桥接",
   "mcp_config": {
-    "transport_type": 2,
+    "transport_type": 1,
     "endpoint": "https://<your-https-host>/mcp?token=<mcp.token>"
   }
 }
 ```
 
 - **返回示例**：`{"data":{"connector":{"connector_id":"471206408706","enabled":true}},"code":0}`。
-- **`transport_type` 取值**：`1` = `STREAMABLE_HTTP`，`2` = `SSE_HTTP`（传 `3` 会报 `connector config format illegal`）；如果由豆包客户端本地拉起进程，也可使用 `stdio_config{command, params, env}` 并通过 `MCP_HTTP_TOKEN` 传递令牌。
+- **`transport_type` 取值**：当前网关通过 `POST /mcp` 实现 Streamable HTTP，**请使用 `1`（`STREAMABLE_HTTP`）**；`GET /mcp` 目前仅返回空响应，无法完成传统 `2`（`SSE_HTTP`）握手（传 `3` 会报 `connector config format illegal`）。若由客户端本地拉起进程，也可使用 `stdio_config{command, params, env}` 并通过 `MCP_HTTP_TOKEN` 传递令牌。
 - **如果 Connector 支持自定义请求头**：优先使用 `Authorization: Bearer <mcp.token>` 替代 URL 查询参数中的 `?token=`。
 - **管理接口**：更新配置使用 `.../connector/update_personal`，会话级启停使用 `.../skills/connector/set_conversation_enabled`。
 
