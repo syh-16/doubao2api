@@ -205,7 +205,7 @@ Content-Type: application/json
 
 网关在 `internal/server/mcp.go` 内置 Streamable HTTP / JSON-RPC 2.0 端点 `POST /mcp`（内置 `Bash` / `Read` / `Write` / `List`），其权限与访问控制如下：
 
-- **工具权限边界**：`Read` / `Write` / `List` 通过 `resolveWithinRoot` 严格限制在 `work_mode.workspace` 目录内（防 `../` 路径穿越）；**`Bash` 仅将 `work_mode.workspace` 设为 Shell 起始工作目录（`cmd.Dir`）并受 `mcp.exec_timeout_seconds` 超时限制，不构成文件系统隔离，命令仍拥有网关进程完整的文件与系统访问权限**（需隔离请使用容器或低权限运行用户）。
+- **工具权限边界**：`Read` / `Write` / `List` 通过 `resolveWithinRoot` 检查传入路径是否超出 `work_mode.workspace`（防 `../` 越界，**此检查不解析符号链接**）；**`Bash` 仅将 `work_mode.workspace` 设为 Shell 起始工作目录（`cmd.Dir`）并受 `mcp.exec_timeout_seconds` 超时限制，不构成文件系统隔离，命令仍拥有网关进程完整的文件与系统访问权限**（需隔离请使用容器或低权限运行用户）。
 - **未配置令牌时**：仅允许本机回环地址（`127.0.0.1` / `::1`）访问，直接配置远程 `endpoint` 会被网关返回 `403`（`-32001`）拒绝。
 - **配置令牌后**：在 `config.json` 设置 `mcp.token` 或环境变量 `DOUBAO2API_MCP_TOKEN`，所有本机及远程调用均需携带相同令牌（支持 `Authorization: Bearer <token>`、`x-api-key: <token>` 或 `?token=<token>`）；使用 `scripts/mcp_stdio_bridge.py` 时在环境变量设置 `MCP_HTTP_TOKEN`。
 - **显式公网放行**：`mcp.allow_public: true` 仅限受信任隔离内网，公网环境禁止开启。
@@ -237,7 +237,7 @@ Content-Type: application/json
 |---|---|---|
 | 协议标准 | 豆包私有轮询协议 | 标准 MCP（Streamable HTTP / JSON-RPC 2.0） |
 | 维护成本 | 高（易随客户端版本变动） | 低（官方开放接口） |
-| 权限与安全 | 复用账号 Cookie + `local.workspace.apply` 路径约束 | 默认仅回环 + `mcp.token` 鉴权（`Read`/`Write`/`List` 路径约束；`Bash` 继承网关进程权限） |
+| 权限与安全 | 复用账号 Cookie + `local.workspace.apply` 路径检查（不解析符号链接） | 默认仅回环 + `mcp.token` 鉴权（`Read`/`Write`/`List` 检查传入路径且不解析符号链接；`Bash` 继承网关进程权限） |
 | 适用场景 | 模拟客户端内置 Agent 循环 | 为模型或 IDE 挂载自定义本机/远程工具 |
 
 ---

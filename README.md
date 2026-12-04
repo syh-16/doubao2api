@@ -31,7 +31,7 @@
 - **多密钥分发与统计**：`/v1/*` 强制校验 API Key（支持 `Authorization: Bearer` / `x-api-key`），按密钥统计 7 日与当日估算用量。
 - **跨域与容器化**：`/v1/*` 默认支持 CORS 预检（可配 `cors.allow_origins`），内置多阶段 `Dockerfile`、`docker-compose.yml` 与 Windows x64 预编译包发布。
 - **每日自动签到 & 额度查询**：定时调用豆包签到接口领额度并落盘，实时汇总账号剩余额度；上游静默超阈值自动下发 SSE `: ping` 心跳保活。
-- **内置 MCP Server**：暴露 `/mcp`（Streamable HTTP / JSON-RPC 2.0），默认仅限回环访问，支持 `mcp.token` / `DOUBAO2API_MCP_TOKEN` 鉴权；`Read`/`Write`/`List` 路径限制在 `work_mode.workspace` 内，`Bash` 具备执行超时控制。
+- **内置 MCP Server**：暴露 `/mcp`（Streamable HTTP / JSON-RPC 2.0），默认仅限回环访问，支持 `mcp.token` / `DOUBAO2API_MCP_TOKEN` 鉴权；`Read`/`Write`/`List` 会检查传入路径是否超出 `work_mode.workspace`（不解析符号链接），`Bash` 具备执行超时控制。
 
 ### 现代管理面板（FastAPI + 零构建单页前端，8 个页签）
 支持**深色 / 浅色一键切换**与**移动端抽屉导航**，无需安装 Node.js 即可运行：
@@ -302,7 +302,7 @@ print(resp.choices[0].message.content)
 | 内置工具 | 说明 | 边界与权限说明 |
 |---|---|---|
 | `Bash` | 执行本机 Shell 命令（Windows 走 PowerShell，Linux/macOS 走 `/bin/sh`） | **仅将 `work_mode.workspace` 设为 Shell 起始工作目录（不提供文件系统隔离）**，命令仍继承网关进程完整的文件与系统访问权限；受 `mcp.exec_timeout_seconds`（默认 30s）超时限制 |
-| `Read` | 读取工作区内文件，返回带行号文本 | 路径严格限制在 `work_mode.workspace` 根目录内（防 `../` 路径穿越） |
+| `Read` | 读取工作区内文件，返回带行号文本 | 检查传入路径是否超出 `work_mode.workspace`（防 `../` 越界），**此检查不解析符号链接** |
 | `Write` | 覆盖或新建工作区内文件 | 同上 |
 | `List` | 列出工作区内目录内容 | 同上 |
 
@@ -315,7 +315,7 @@ print(resp.choices[0].message.content)
 >   - 请求头 `Authorization: Bearer <token>`（推荐）
 >   - 请求头 `x-api-key: <token>`
 >   - 查询参数 `?token=<token>`（适用于不支持自定义请求头的客户端，建议配合 HTTPS 使用）
-> - **权限隔离边界**：`work_mode.workspace` 仅对 `Read` / `Write` / `List` 做路径约束；`Bash` 仅以该目录作为初始工作目录（`cmd.Dir`），**不构成文件系统隔离**，如需限制命令访问范围请以低权限用户或在容器/虚拟机中运行网关。
+> - **权限隔离边界**：`Read` / `Write` / `List` 仅检查传入路径是否超出 `work_mode.workspace`（此检查不解析符号链接）；`Bash` 仅以该目录作为初始工作目录（`cmd.Dir`），**不构成文件系统隔离**，如需限制访问范围请以低权限用户或在容器/虚拟机中运行网关。
 > - **跨主机安全传输**：两端不在同一主机时，请使用受信任的 HTTPS 反向代理并启用 `mcp.token`，或通过 SSH 隧道转发至网关回环地址。
 > - **`mcp.allow_public`**：仅在完全隔离的受信任内网按需设为 `true`；**严禁在公网环境开启**。
 
@@ -382,7 +382,7 @@ Content-Type: application/json
 chat/completion → msg/ack 拉取 cmd_call（含重试）→ 工作区内执行 → upload_tool_call_result → msg/complete
 ```
 
-- **已打通**：`msg/ack` 窗口轮询与失败重试、`local.workspace.apply` 在 `work_mode.workspace` 内安全落盘并回传。
+- **已打通**：`msg/ack` 窗口轮询与失败重试、`local.workspace.apply` 校验传入路径后在 `work_mode.workspace` 内落盘并回传（此检查不解析符号链接）。
 - **未完成**：`Bash` / `Read` 等 IDE 工具尚未被模型自动选中（工具声明需挂在自有 Connector 下）。
 
 > [!CAUTION]
